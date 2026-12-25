@@ -27,6 +27,7 @@ flowchart LR
 - Delivery is **at-least-once**: receivers should de-duplicate on `X-Webhook-Delivery`.
 - A circuit breaker per host defers requests without using up attempts.
 - Give each worker process its own `WORKER_CONSUMER_NAME`.
+- Event enqueue markers expire after `QUEUED_EVENT_TTL_SECONDS` (default: 24 hours).
 
 ## Security
 
@@ -48,6 +49,11 @@ Inside Docker DATABASE_URL is postgresql+psycopg://postgres:postgres@db:5432/web
 
     pip install -r requirements-dev.txt
     pytest
+
+The regular suite uses SQLite and fakeredis for fast unit tests. Integration tests
+use real PostgreSQL and Redis when `INTEGRATION_DATABASE_URL` and
+`INTEGRATION_REDIS_URL` are set; they create and remove a uniquely named
+PostgreSQL schema and expect a dedicated Redis database. CI runs both services.
 
 ## Load test
 
@@ -72,10 +78,10 @@ To reproduce, start PostgreSQL and Redis with an empty database, set `API_KEY`, 
 
 ## API usage
 
-All business endpoints require X-API-Key matching API_KEY in .env. Create subscription JSON: {"target_url":"https://your-endpoint.example/hook","secret":"long-random-secret-value","event_type":"*"}. Publish event JSON: {"event_type":"order.created","idempotency_key":"order-1-created","payload":{"order_id":1}}.
+All business endpoints require X-API-Key matching API_KEY in .env. Create subscription JSON: {"target_url":"https://your-endpoint.example/hook","secret":"long-random-secret-value","event_type":"*"}. Publish event JSON: {"event_type":"order.created","idempotency_key":"order-1-created","payload":{"order_id":1}}. Use `GET /deliveries` to find delivery IDs for replay. Deleting a subscription deactivates it while retaining its delivery history.
 
 Outgoing webhook headers: X-Webhook-Timestamp, X-Webhook-Signature, X-Webhook-Event, X-Webhook-Delivery. HMAC signs timestamp + dot + exact raw request bytes.
 
 ## Known gaps
 
-One demo tenant and one API key; no per-tenant ownership. SSRF DNS rebinding needs DNS pinning or an egress proxy. No delivery list endpoint. Deleting a subscription that has deliveries fails. `event:queued:*` keys never expire. No metrics, tracing, TLS or secret manager.
+One demo tenant and one API key; no per-tenant ownership. SSRF DNS rebinding needs DNS pinning or an egress proxy. No metrics, tracing, TLS or secret manager.

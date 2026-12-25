@@ -1,6 +1,6 @@
 from app import worker
 from app.db import settings
-from app.models import Delivery, Event
+from app.models import Delivery, Event, Subscription
 
 EVENT = {"event_type": "order.created", "idempotency_key": "o-1", "payload": {}}
 
@@ -12,6 +12,11 @@ def test_same_key_creates_and_queues_once(client, db, redis):
     assert first.json()["id"] == second.json()["id"]
     assert db.query(Event).count() == 1
     assert redis.xlen(settings.redis_stream_name) == 1
+    assert (
+        0
+        < redis.ttl(f"event:queued:{first.json()['id']}")
+        <= settings.queued_event_ttl_seconds
+    )
 
 
 def test_repeated_fan_out_creates_no_duplicates(db, redis, seeded):
@@ -38,3 +43,30 @@ def test_secret_is_never_returned(client):
     body = {"target_url": "https://a.example/hook", "secret": "x" * 20}
     assert "secret" not in client.post("/subscriptions", json=body).json()
     assert "secret" not in client.get("/subscriptions").json()[0]
+
+
+def test_subscription_delete_deactivates_and_deliveries_are_listed(
+    client, db, seeded
+):
+    subscription = db.query(Subscription).order_by(Subscription.id).first()
+    delivery = Delivery(
+        event_id=seeded.id,
+        subscription_id=subscription.id,
+        status="dead_letter",
+        attempts=5,
+    )
+    db.add(delivery)
+    db.commit()
+    delivery_id = delivery.id
+
+    response = client.delete(f"/subscriptions/{subscription.id}")
+
+    assert response.status_code == 204
+    db.refresh(subscription)
+    assert subscription.is_active is False
+    assert all(
+        sub["id"] != subscription.id for sub in client.get("/subscriptions").json()
+    )
+    deliveries_response = client.get("/deliveries")
+    assert deliveries_response.status_code == 200
+    assert deliveries_response.json()[0]["id"] == delivery_id

@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import datetime
 from fastapi import FastAPI, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from redis import Redis
@@ -15,7 +16,7 @@ app = FastAPI(title=settings.app_name, version="0.1.0")
 ENQUEUE_LUA = """
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
 local stream_id = redis.call('XADD', KEYS[2], '*', 'event_id', ARGV[1], 'event_type', ARGV[2], 'payload', ARGV[3])
-redis.call('SET', KEYS[1], stream_id)
+redis.call('SET', KEYS[1], stream_id, 'EX', ARGV[4])
 return stream_id
 """
 
@@ -29,6 +30,7 @@ def enqueue_event(redis, event):
         str(event.id),
         event.event_type,
         json.dumps(event.payload),
+        settings.queued_event_ttl_seconds,
     )
 
 
@@ -101,7 +103,7 @@ def add_subscription(
 
 @app.get("/subscriptions", response_model=list[SubscriptionOut])
 def list_subscriptions(db: Session = Depends(get_db), key=Depends(secured)):
-    return db.query(Subscription).filter_by(user_id=1).all()
+    return db.query(Subscription).filter_by(user_id=1, is_active=True).all()
 
 
 @app.delete("/subscriptions/{sid}", status_code=204)
@@ -109,7 +111,7 @@ def delete_subscription(sid: int, db: Session = Depends(get_db), key=Depends(sec
     sub = db.query(Subscription).filter_by(id=sid, user_id=1).first()
     if not sub:
         raise HTTPException(404, "Subscription not found")
-    db.delete(sub)
+    sub.is_active = False
     db.commit()
 
 
@@ -165,6 +167,30 @@ def get_event(eid: int, db: Session = Depends(get_db), key=Depends(secured)):
         "payload": event.payload,
         "idempotency_key": event.idempotency_key,
     }
+
+
+class DeliveryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_id: int
+    subscription_id: int
+    status: str
+    attempts: int
+    response_status: int | None
+    last_error: str | None
+    created_at: datetime
+
+
+@app.get("/deliveries", response_model=list[DeliveryOut])
+def list_deliveries(db: Session = Depends(get_db), key=Depends(secured)):
+    return (
+        db.query(Delivery)
+        .join(Event, Delivery.event_id == Event.id)
+        .filter(Event.user_id == 1)
+        .order_by(Delivery.id)
+        .all()
+    )
 
 
 @app.post("/deliveries/{delivery_id}/replay", status_code=202)

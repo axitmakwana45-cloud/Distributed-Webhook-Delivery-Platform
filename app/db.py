@@ -1,5 +1,6 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from functools import lru_cache
 
@@ -14,6 +15,7 @@ class Settings(BaseSettings):
     rate_limit_requests: int = 100
     rate_limit_window_seconds: int = 60
     redis_stream_name: str = "webhook:events"
+    queued_event_ttl_seconds: int = Field(default=86400, gt=0)
     redis_consumer_group: str = "webhook-workers"
     worker_consumer_name: str = "worker-1"
     worker_concurrency: int = 10
