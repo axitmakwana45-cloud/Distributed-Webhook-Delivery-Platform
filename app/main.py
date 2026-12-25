@@ -1,8 +1,11 @@
 import json
+import time
 from fastapi import FastAPI, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from redis import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.db import settings, engine, get_db
 from app.models import Event, Subscription, Delivery
@@ -46,6 +49,17 @@ class SubscriptionIn(BaseModel):
     event_type: str = "*"
 
 
+class SubscriptionOut(BaseModel):
+    """Public view of a subscription. The signing secret is never returned."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    target_url: str
+    event_type: str
+    is_active: bool
+
+
 @app.get("/")
 def root():
     return {"name": settings.app_name, "docs": "/docs"}
@@ -68,7 +82,7 @@ def health():
     return out
 
 
-@app.post("/subscriptions", status_code=201)
+@app.post("/subscriptions", status_code=201, response_model=SubscriptionOut)
 def add_subscription(
     body: SubscriptionIn, db: Session = Depends(get_db), key=Depends(secured)
 ):
@@ -82,15 +96,10 @@ def add_subscription(
     db.add(sub)
     db.commit()
     db.refresh(sub)
-    return {
-        "id": sub.id,
-        "target_url": sub.target_url,
-        "event_type": sub.event_type,
-        "is_active": sub.is_active,
-    }
+    return sub
 
 
-@app.get("/subscriptions")
+@app.get("/subscriptions", response_model=list[SubscriptionOut])
 def list_subscriptions(db: Session = Depends(get_db), key=Depends(secured)):
     return db.query(Subscription).filter_by(user_id=1).all()
 
@@ -119,8 +128,17 @@ def publish_event(body: EventIn, db: Session = Depends(get_db), key=Depends(secu
             idempotency_key=body.idempotency_key,
         )
         db.add(event)
-        db.commit()
-        db.refresh(event)
+        try:
+            db.commit()
+            db.refresh(event)
+        except IntegrityError:
+            # A concurrent request with the same idempotency key won the insert.
+            db.rollback()
+            event = (
+                db.query(Event)
+                .filter_by(user_id=1, idempotency_key=body.idempotency_key)
+                .one()
+            )
     try:
         enqueue_event(Redis.from_url(settings.redis_url, decode_responses=True), event)
     except Exception as e:
@@ -161,15 +179,20 @@ def replay_delivery(
     event = db.query(Event).filter_by(id=delivery.event_id, user_id=1).first()
     if not event:
         raise HTTPException(404, "Event not found")
-    # A replay intentionally bypasses the original event enqueue-dedupe key.
-    Redis.from_url(settings.redis_url, decode_responses=True).xadd(
-        settings.redis_stream_name,
-        {
-            "event_id": str(event.id),
-            "event_type": event.event_type,
-            "payload": json.dumps(event.payload),
-        },
-    )
-    delivery.status = "replayed"
+    # Replay only this delivery: other subscribers of the event are not touched.
+    previous = (delivery.status, delivery.attempts)
+    delivery.status, delivery.attempts = "pending", 0
     db.commit()
-    return {"message": "Event queued for redelivery", "event_id": event.id}
+    try:
+        Redis.from_url(settings.redis_url, decode_responses=True).zadd(
+            settings.retry_set_name, {str(delivery.id): time.time()}
+        )
+    except RedisError as e:
+        delivery.status, delivery.attempts = previous
+        db.commit()
+        raise HTTPException(503, "Queue is unavailable; try the replay again") from e
+    return {
+        "message": "Delivery queued for redelivery",
+        "delivery_id": delivery.id,
+        "event_id": event.id,
+    }

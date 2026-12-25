@@ -99,8 +99,8 @@ class CircuitBreaker:
     def before(self, host):
         k = "cb:" + host
         state = self.r.hgetall(k)
-        if state.get(b"state") == b"open":
-            if time.time() - float(state.get(b"opened_at", b"0")) < self.reset:
+        if state.get("state") in ("open", "half_open"):
+            if time.time() - float(state.get("opened_at", "0")) < self.reset:
                 raise CircuitOpenError("Circuit open")
             if not self.r.set(k + ":probe", "1", nx=True, ex=10):
                 raise CircuitOpenError("Half-open probe busy")

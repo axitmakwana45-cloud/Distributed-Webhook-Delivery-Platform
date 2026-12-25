@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     redis_stream_name: str = "webhook:events"
     redis_consumer_group: str = "webhook-workers"
     worker_consumer_name: str = "worker-1"
+    worker_concurrency: int = 10
+    retry_set_name: str = "webhook:retries"
+    retry_lease_seconds: int = 60
+    reclaim_idle_ms: int = 60000
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
