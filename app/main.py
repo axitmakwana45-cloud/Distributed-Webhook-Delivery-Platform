@@ -9,6 +9,15 @@ from app.models import Event, Subscription, Delivery
 from app.security import require_api_key, validate_target_url, RateLimiter
 
 app=FastAPI(title=settings.app_name,version="0.1.0")
+ENQUEUE_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+local stream_id = redis.call('XADD', KEYS[2], '*', 'event_id', ARGV[1], 'event_type', ARGV[2], 'payload', ARGV[3])
+redis.call('SET', KEYS[1], stream_id)
+return stream_id
+"""
+def enqueue_event(redis,event):
+    return redis.eval(ENQUEUE_LUA,2,f"event:queued:{event.id}",settings.redis_stream_name,str(event.id),event.event_type,json.dumps(event.payload))
+
 def secured(identity=Depends(require_api_key)):
     RateLimiter(Redis.from_url(settings.redis_url)).check(identity)
     return identity
@@ -56,11 +65,13 @@ def delete_subscription(sid:int,db:Session=Depends(get_db),key=Depends(secured))
 @app.post("/events",status_code=201)
 def publish_event(body:EventIn,db:Session=Depends(get_db),key=Depends(secured)):
     event=db.query(Event).filter_by(user_id=1,idempotency_key=body.idempotency_key).first()
-    if event: return {"id":event.id,"event_type":event.event_type,"payload":event.payload,"idempotency_key":event.idempotency_key}
-    event=Event(user_id=1,event_type=body.event_type,payload=body.payload,idempotency_key=body.idempotency_key)
-    db.add(event); db.commit(); db.refresh(event)
-    try: Redis.from_url(settings.redis_url,decode_responses=True).xadd(settings.redis_stream_name,{"event_id":str(event.id),"event_type":event.event_type,"payload":json.dumps(event.payload)})
-    except Exception as e: raise HTTPException(503,"Event saved; retry with same idempotency key after Redis recovers") from e
+    if not event:
+        event=Event(user_id=1,event_type=body.event_type,payload=body.payload,idempotency_key=body.idempotency_key)
+        db.add(event); db.commit(); db.refresh(event)
+    try:
+        enqueue_event(Redis.from_url(settings.redis_url,decode_responses=True),event)
+    except Exception as e:
+        raise HTTPException(503,"Event is persisted but queue is unavailable; retry with the same idempotency key") from e
     return {"id":event.id,"event_type":event.event_type,"payload":event.payload,"idempotency_key":event.idempotency_key}
 
 @app.get("/events/{eid}")
@@ -76,6 +87,7 @@ def replay_delivery(delivery_id:int,db:Session=Depends(get_db),key=Depends(secur
     if delivery.status not in {"dead_letter","failed"}: raise HTTPException(409,"Only failed/dead-letter deliveries can be replayed")
     event=db.query(Event).filter_by(id=delivery.event_id,user_id=1).first()
     if not event: raise HTTPException(404,"Event not found")
+    # A replay intentionally bypasses the original event enqueue-dedupe key.
     Redis.from_url(settings.redis_url,decode_responses=True).xadd(settings.redis_stream_name,{"event_id":str(event.id),"event_type":event.event_type,"payload":json.dumps(event.payload)})
     delivery.status="replayed"; db.commit()
     return {"message":"Event queued for redelivery","event_id":event.id}
