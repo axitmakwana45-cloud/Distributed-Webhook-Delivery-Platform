@@ -1,39 +1,28 @@
 # Distributed Webhook Delivery Platform
 
-Backend-first webhook delivery service using FastAPI, PostgreSQL, Redis Streams and a separate worker. This repository contains the Phase 1–6 baseline.
+FastAPI + PostgreSQL + Redis Streams + worker. Phases 1–6 foundation is implemented.
 
-## Phase coverage
-1. Foundation: FastAPI, environment settings, SQLAlchemy models/session, DATABASE_URL, Alembic scaffold and Docker Compose.
-2. Event management: publish/lookup events, idempotency key, subscription create/list/delete.
+1. Foundation: settings, SQLAlchemy models/session, DATABASE_URL, Alembic scaffold, Docker Compose.
+2. Event management: event publish/read, idempotency, subscription CRUD.
 3. Redis Streams: producer, consumer group and acknowledgement.
-4. Worker: independent HTTP delivery worker, event filtering and persisted outcomes.
-5. Reliability foundation: delivery status/attempt count and circuit breaker. Scheduled exponential retries, DLQ, replay API and crashed-consumer reclaim remain TODO.
-6. Security: API-key authentication, HMAC-SHA256 timestamp signatures, verification helper, atomic Redis rate limiter, non-public IP URL rejection, redirects disabled and Redis-shared circuit breaker.
+4. Worker: independent HTTP delivery worker with persisted delivery status.
+5. Reliability: bounded exponential retry (5 attempts), Redis dead-letter stream and manual replay endpoint. Consumer pending-message reclaim remains TODO.
+6. Security: API key, HMAC-SHA256 timestamp signature, verification helper, atomic Redis rate limit, SSRF IP checks, redirects disabled and Redis circuit breaker.
 
-## Start (Windows PowerShell)
-1. Copy .env.example to .env using Copy-Item .env.example .env.
-2. Change API_KEY and pgAdmin password in .env.
-3. Run docker compose up --build -d.
+## Start (PowerShell)
+Copy-Item .env.example .env
+Edit API_KEY and pgAdmin password, then run docker compose up --build -d.
+API docs: http://localhost:8000/docs | pgAdmin: http://localhost:5050
 
-API docs: http://localhost:8000/docs
-pgAdmin: http://localhost:5050
+Inside Docker DATABASE_URL is postgresql+psycopg://postgres:postgres@db:5432/webhooks. From Windows host use localhost instead of db. pgAdmin server host is db, port 5432.
 
-## DATABASE_URL
-Inside Docker: postgresql+psycopg://postgres:postgres@db:5432/webhooks
-From Windows host: replace db with localhost.
-In pgAdmin register a server using host db, port 5432, database webhooks and credentials from Compose.
+## Alembic (run manually after containers start)
+docker compose exec api alembic revision --autogenerate -m initial_schema
+docker compose exec api alembic upgrade head
+Do not run alembic init; migrations directory/template are prepared.
 
-## Alembic (run manually)
-Migration environment and template are scaffolded. After containers start, run:
-- docker compose exec api alembic revision --autogenerate -m initial_schema
-- docker compose exec api alembic upgrade head
-Do not run alembic init; migrations directory is already prepared.
+All business endpoints require X-API-Key matching API_KEY in .env. Create subscription JSON: {"target_url":"https://your-endpoint.example/hook","secret":"long-random-secret-value","event_type":"*"}. Publish event JSON: {"event_type":"order.created","idempotency_key":"order-1-created","payload":{"order_id":1}}.
 
-## API
-Business endpoints require X-API-Key equal to API_KEY from .env.
-Create subscription JSON: {"target_url":"https://your-public-endpoint.example/webhook","secret":"a-long-random-secret","event_type":"*"}
-Publish event JSON: {"event_type":"order.created","idempotency_key":"order-100-created","payload":{"order_id":100}}
-Outgoing requests include X-Webhook-Timestamp, X-Webhook-Signature (sha256=<hex>), X-Webhook-Event and X-Webhook-Delivery. HMAC input is timestamp + dot + exact raw request bytes. Receiver helper: app.security.verify_signature.
+Outgoing webhook headers: X-Webhook-Timestamp, X-Webhook-Signature, X-Webhook-Event, X-Webhook-Delivery. HMAC signs timestamp + dot + exact raw request bytes.
 
-## Production gaps
-This is a portfolio baseline, not production-ready. It currently uses one configured API key and demo tenant ID 1; add per-tenant hashed API keys and ownership scopes. SSRF validation rejects non-global IPs and redirects are disabled, but DNS rebinding requires DNS pinning or an egress proxy. Delivery currently performs one attempt; add exponential retries, DLQ, replay and XAUTOCLAIM recovery. Add tests, metrics, tracing, structured logs, secret management and TLS before public deployment.
+Production gaps: demo tenant ID 1 and one API key; implement real tenant/user ownership and hashed per-tenant keys. SSRF DNS rebinding needs DNS pinning or egress proxy. Consumer pending reclaim, test suite, metrics, tracing, TLS and secret manager integration remain required before production.

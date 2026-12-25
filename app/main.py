@@ -5,13 +5,12 @@ from redis import Redis
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.db import settings, engine, get_db
-from app.models import Event, Subscription
+from app.models import Event, Subscription, Delivery
 from app.security import require_api_key, validate_target_url, RateLimiter
 
 app=FastAPI(title=settings.app_name,version="0.1.0")
 def secured(identity=Depends(require_api_key)):
-    limiter=RateLimiter(Redis.from_url(settings.redis_url))
-    limiter.check(identity)
+    RateLimiter(Redis.from_url(settings.redis_url)).check(identity)
     return identity
 
 class EventIn(BaseModel):
@@ -69,3 +68,14 @@ def get_event(eid:int,db:Session=Depends(get_db),key=Depends(secured)):
     event=db.query(Event).filter_by(id=eid,user_id=1).first()
     if not event: raise HTTPException(404,"Event not found")
     return {"id":event.id,"event_type":event.event_type,"payload":event.payload,"idempotency_key":event.idempotency_key}
+
+@app.post("/deliveries/{delivery_id}/replay",status_code=202)
+def replay_delivery(delivery_id:int,db:Session=Depends(get_db),key=Depends(secured)):
+    delivery=db.query(Delivery).filter_by(id=delivery_id).first()
+    if not delivery: raise HTTPException(404,"Delivery not found")
+    if delivery.status not in {"dead_letter","failed"}: raise HTTPException(409,"Only failed/dead-letter deliveries can be replayed")
+    event=db.query(Event).filter_by(id=delivery.event_id,user_id=1).first()
+    if not event: raise HTTPException(404,"Event not found")
+    Redis.from_url(settings.redis_url,decode_responses=True).xadd(settings.redis_stream_name,{"event_id":str(event.id),"event_type":event.event_type,"payload":json.dumps(event.payload)})
+    delivery.status="replayed"; db.commit()
+    return {"message":"Event queued for redelivery","event_id":event.id}

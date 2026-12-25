@@ -1,4 +1,4 @@
-import json, logging
+import json, logging, time
 from urllib.parse import urlparse
 import httpx
 from redis import Redis
@@ -8,6 +8,8 @@ from app.security import validate_target_url, sign_payload, CircuitBreaker
 
 logging.basicConfig(level=logging.INFO)
 log=logging.getLogger("webhook-worker")
+MAX_ATTEMPTS=5
+BASE_BACKOFF_SECONDS=2
 
 def deliver(db,redis,event_id):
     event=db.query(Event).filter_by(id=event_id).first()
@@ -20,17 +22,33 @@ def deliver(db,redis,event_id):
         db.add(d); db.commit(); db.refresh(d)
         host=urlparse(sub.target_url).hostname or "unknown"
         try:
-            validate_target_url(sub.target_url); breaker.before(host)
+            validate_target_url(sub.target_url)
             ts,sig=sign_payload(sub.secret,body)
             headers={"Content-Type":"application/json","X-Webhook-Timestamp":ts,"X-Webhook-Signature":sig,"X-Webhook-Event":event.event_type,"X-Webhook-Delivery":str(d.id)}
-            with httpx.Client(timeout=settings.webhook_timeout_seconds,follow_redirects=False) as client: response=client.post(sub.target_url,content=body,headers=headers)
-            d.attempts=1; d.response_status=response.status_code
-            if 200<=response.status_code<300: d.status="success"; breaker.success(host)
-            else: d.status="failed"; d.last_error=f"HTTP {response.status_code}"; breaker.failure(host)
+            for attempt in range(1,MAX_ATTEMPTS+1):
+                d.attempts=attempt
+                try:
+                    breaker.before(host)
+                    with httpx.Client(timeout=settings.webhook_timeout_seconds,follow_redirects=False) as client:
+                        response=client.post(sub.target_url,content=body,headers=headers)
+                    d.response_status=response.status_code
+                    if 200<=response.status_code<300:
+                        d.status="success"; d.last_error=None; breaker.success(host); break
+                    d.last_error=f"HTTP {response.status_code}"
+                    breaker.failure(host)
+                except Exception as exc:
+                    d.last_error=str(exc)[:2000]
+                    try: breaker.failure(host)
+                    except Exception: log.exception("Circuit breaker update failed")
+                if attempt<MAX_ATTEMPTS:
+                    d.status="retrying"; db.add(d); db.commit()
+                    time.sleep(min(BASE_BACKOFF_SECONDS*(2**(attempt-1)),60))
+                else:
+                    d.status="dead_letter"
+                    redis.xadd("webhook:dead-letter",{"delivery_id":str(d.id),"event_id":str(event.id),"subscription_id":str(sub.id),"error":d.last_error or "delivery failed"})
         except Exception as exc:
-            d.attempts=1; d.status="failed"; d.last_error=str(exc)[:2000]
-            try: breaker.failure(host)
-            except Exception: log.exception("Circuit breaker update failed")
+            d.status="dead_letter"; d.last_error=str(exc)[:2000]
+            redis.xadd("webhook:dead-letter",{"delivery_id":str(d.id),"event_id":str(event.id),"subscription_id":str(sub.id),"error":d.last_error})
         db.add(d); db.commit()
 
 def run():
